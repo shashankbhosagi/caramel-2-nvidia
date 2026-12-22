@@ -1,5 +1,6 @@
 """PyTorch acoustic model for the original Caramel-2 safetensors checkpoint."""
 
+import copy
 import math
 from pathlib import Path
 from typing import Optional, Sequence
@@ -11,6 +12,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 KV = tuple[Tensor, Tensor]
+VRAM_MODES = ("default", "balanced", "low", "minimal")
 
 
 class RotaryTable(nn.Module):
@@ -227,7 +229,9 @@ class CaramelAcousticModel(nn.Module):
         self.residual_lm = TransformerStack(b["hidden_size"], b["intermediate_size"], b["residual_layers"],
                                             b["num_heads"], b["num_kv_heads"], b["head_dim"], b["rms_eps"],
                                             rope=None if b["residual_no_rope"] else lm_rope)
-        self.feat_encoder = PatchEncoder(cfg["encoder"], b["num_kv_heads"], b["rms_eps"], local_rope, cfg["feat_dim"])
+        # The encoder and estimator may live on different devices.
+        self.feat_encoder = PatchEncoder(cfg["encoder"], b["num_kv_heads"], b["rms_eps"],
+                                         copy.deepcopy(local_rope), cfg["feat_dim"])
         self.estimator = FlowEstimator(cfg["flow"], b["num_kv_heads"], b["rms_eps"], local_rope, cfg["feat_dim"])
         self.fsq_layer = BottleneckQuantizer(b["hidden_size"], cfg["fsq_dim"], cfg["fsq_scale"])
         self.enc_to_lm_proj = nn.Linear(cfg["encoder"]["hidden_size"], b["hidden_size"], bias=True)
@@ -237,12 +241,25 @@ class CaramelAcousticModel(nn.Module):
         self.stop_proj = nn.Linear(b["hidden_size"], b["hidden_size"], bias=True)
         self.stop_head = nn.Linear(b["hidden_size"], 2, bias=False)
 
-    def load_checkpoint(self, path: Path, device: torch.device, dtype: torch.dtype) -> None:
-        """Fuse projections one at a time so only one copy of the model resides on the GPU."""
+    def load_checkpoint(self, path: Path, device: torch.device, dtype: torch.dtype, *,
+                        vram_mode: str = "default") -> None:
+        """Load directly to the final devices, including during projection fusion."""
+        if vram_mode not in VRAM_MODES:
+            raise ValueError(f"Unknown VRAM mode {vram_mode!r}. Choose from {', '.join(VRAM_MODES)}.")
+        if device.type != "cuda" and vram_mode != "default":
+            raise ValueError("VRAM offloading requires CUDA. Use the default mode for CPU inference.")
         raw = {k.removeprefix("feat_decoder."): v for k, v in load_file(path).items()}
 
         def take(key: str) -> Tensor:
-            return raw.pop(key).to(device=device, dtype=dtype)
+            tensor = raw.pop(key)
+            if vram_mode != "default" and key == "base_lm.embed_tokens.weight":
+                # Keep the original memory-mapped table. Only the selected rows are transferred.
+                return tensor
+            if vram_mode in ("low", "minimal"):
+                on_gpu = key.startswith("estimator.") or (vram_mode == "low" and key.startswith("feat_encoder."))
+                if not on_gpu:
+                    return tensor.float()
+            return tensor.to(device=device, dtype=dtype)
 
         fused = {}
         for key in self.state_dict():
@@ -259,5 +276,8 @@ class CaramelAcousticModel(nn.Module):
         if raw:
             raise ValueError(f"Unexpected acoustic checkpoint keys: {list(raw)}")
         self.load_state_dict(fused, strict=True, assign=True)
-        self.to(device=device)  # move the non-persistent float32 rotary tables
+        # Rotary tables are non-persistent FP32 buffers, absent from the checkpoint.
+        for stack in (self.base_lm, self.residual_lm, self.feat_encoder.encoder, self.estimator.decoder):
+            if stack._rope is not None:
+                stack._rope.to(device=stack.norm.weight.device)
         self.requires_grad_(False).eval()

@@ -13,8 +13,9 @@ def _snake(x: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
 
 
 class CaramelVocoder:
-    def __init__(self, path: Path, rates: list[int], device: torch.device):
+    def __init__(self, path: Path, rates: list[int], device: torch.device, *, small_chunks: bool = False):
         self.device = torch.device(device)
+        self.chunk_frames = 32 if small_chunks or self.device.type == "cpu" else 128
         self.rates = rates
         self.weights = {}
         for name, tensor in load_file(path).items():
@@ -34,7 +35,7 @@ class CaramelVocoder:
         """Decode one [1, frames, channels] utterance, or reuse state for live chunks."""
         # Limit peak activation memory for long utterances. Each frame expands
         # to 1,920 samples. The same history handles internal and live chunks.
-        frames = 32 if self.device.type == "cpu" else 128
+        frames = self.chunk_frames
         if latents.shape[1] > frames:
             if state is None:
                 state = {}

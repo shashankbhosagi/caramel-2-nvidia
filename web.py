@@ -505,6 +505,8 @@ def main():
             parser.error(str(exc))
         server.engine = engine
         runtime = f"{str(engine.device).upper()} ({str(engine.dtype).removeprefix('torch.')})"
+        if engine.vram_mode != "default":
+            runtime += f" · {engine.vram_mode} VRAM mode"
         server.page = HTML.replace("__RUNTIME__", runtime).encode("utf-8")
         print(f"Ready on {runtime} in {time.perf_counter() - t0:.2f}s. "
               f"Open http://127.0.0.1:{server.server_port}", flush=True)

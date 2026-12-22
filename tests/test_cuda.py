@@ -18,6 +18,10 @@ class CudaTests(unittest.TestCase):
     def setUpClass(cls):
         cls.engine = CaramelEngine(device="cuda")
 
+    @classmethod
+    def tearDownClass(cls):
+        del cls.engine
+
     def check_audio(self, audio):
         self.assertEqual(audio.ndim, 1)
         self.assertTrue(np.isfinite(audio).all())
@@ -55,3 +59,31 @@ class CudaTests(unittest.TestCase):
                 engine.cuda_graphs = True
             replay = engine._denoise(noise, lm, res, previous, schedule)
             torch.testing.assert_close(replay, eager)
+
+
+@unittest.skipUnless(torch.cuda.is_available() and (WEIGHTS / "model.safetensors").is_file(),
+                     "requires CUDA and the Caramel-2 checkpoint")
+class VramTests(unittest.TestCase):
+    def test_offloaded_inference(self):
+        for mode in ("balanced", "low", "minimal"):
+            with self.subTest(mode=mode):
+                self.check_profile(mode)
+
+    @torch.inference_mode()
+    def check_profile(self, mode):
+        engine = CaramelEngine(device="cuda", vram_mode=mode)
+        model = engine.model
+        lm = "cuda" if mode == "balanced" else "cpu"
+        local = "cpu" if mode == "minimal" else "cuda"
+        self.assertEqual(model.base_lm.embed_tokens.weight.device.type, "cpu")
+        self.assertEqual(model.base_lm.norm.weight.device.type, lm)
+        self.assertEqual(model.residual_lm.norm.weight.device.type, lm)
+        self.assertEqual(engine.voices[VOICES[0]]["bk"].device.type, lm)
+        self.assertEqual(model.feat_encoder.in_proj.weight.device.type, local)
+        self.assertEqual(engine.vocoder.device.type, local)
+        self.assertEqual(model.estimator.in_proj.weight.device.type, "cuda")
+        self.assertEqual(engine.vocoder.chunk_frames, 32)
+        chunks = list(engine.stream("Hello there."))
+        audio = np.concatenate(chunks)
+        self.assertTrue(np.isfinite(audio).all())
+        self.assertGreater(np.max(np.abs(audio)), 0.001)

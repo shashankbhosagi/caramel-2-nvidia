@@ -20,7 +20,7 @@ from safetensors.torch import load_file
 from scipy import ndimage, signal
 from tokenizers import Tokenizer
 
-from backbone import CaramelAcousticModel
+from backbone import CaramelAcousticModel, VRAM_MODES
 from vocoder import CaramelVocoder
 
 ROOT = Path(__file__).resolve().parent
@@ -301,28 +301,31 @@ class CaramelEngine:
     """Reusable inference engine. Run one request at a time per engine."""
 
     def __init__(self, weights_dir: Path = WEIGHTS, *, device: str = "auto",
-                 dtype: str = "auto", cuda_graphs: bool = True):
+                 dtype: str = "auto", cuda_graphs: bool = True, vram_mode: str = "default"):
         self.device, self.dtype = _runtime(device, dtype)
         self.cuda_graphs = cuda_graphs and self.device.type == "cuda"
+        self.vram_mode = vram_mode
         weights_dir = Path(weights_dir)
         self.cfg = json.loads((weights_dir / "config.json").read_text())
         self.patch_size = int(self.cfg["patch_size"])
         self.feat_dim = int(self.cfg["feat_dim"])
         self.max_length = int(self.cfg["max_length"])
         self.tokenizer = CaramelTokenizer(weights_dir / "tokenizer.json")
+        # Allocate only the checkpoint tensors, without random initialization or a second model copy.
+        with torch.device("meta"):
+            self.model = CaramelAcousticModel(self.cfg)
+        self.model.load_checkpoint(weights_dir / "model.safetensors", self.device, self.dtype, vram_mode=vram_mode)
+        vocoder_device = torch.device("cpu") if vram_mode == "minimal" else self.device
+        self.vocoder = CaramelVocoder(weights_dir / "vocoder.safetensors", self.cfg["vocoder_rates"],
+                                      vocoder_device, small_chunks=vram_mode != "default")
         raw = load_file(weights_dir / "voices.safetensors")
         self.voices = {}
         for voice in VOICES:
             self.voices[voice] = {
-                key: raw[f"{voice}.{key}"].to(self.device, self.dtype) for key in ("bk", "bv", "rk", "rv")
+                key: raw[f"{voice}.{key}"].to(self.model.base_lm.norm.weight) for key in ("bk", "bv", "rk", "rv")
             }
             self.voices[voice]["vec"] = raw[f"{voice}.vec"].float().numpy()
 
-        # Allocate only the checkpoint tensors, without random initialization or a second model copy.
-        with torch.device("meta"):
-            self.model = CaramelAcousticModel(self.cfg)
-        self.model.load_checkpoint(weights_dir / "model.safetensors", self.device, self.dtype)
-        self.vocoder = CaramelVocoder(weights_dir / "vocoder.safetensors", self.cfg["vocoder_rates"], self.device)
         self._graphs: Dict[int, _FlowGraph] = {}
         self._schedules = {}
 
@@ -356,8 +359,9 @@ class CaramelEngine:
             raise ValueError("Text exceeds the model context. Split it into shorter passages.")
 
         m = self.model
-        tokens = torch.tensor([ids], device=self.device)
-        enc, base_kvs = m.base_lm(m.base_lm.embed_tokens(tokens), past_kvs=(v["bk"], v["bv"]), pos_offset=offset)
+        tokens = torch.tensor([ids], device=m.base_lm.embed_tokens.weight.device)
+        embeddings = m.base_lm.embed_tokens(tokens).to(m.base_lm.norm.weight)
+        enc, base_kvs = m.base_lm(embeddings, past_kvs=(v["bk"], v["bv"]), pos_offset=offset)
         res_in = m.fusion_concat_proj(torch.cat((enc, torch.zeros_like(enc)), dim=-1))
         res, res_kvs = m.residual_lm(res_in, past_kvs=(v["rk"], v["rv"]), pos_offset=offset)
         base_cache = _allocate_cache(base_kvs, batch, prefix_len + cap)
@@ -369,6 +373,7 @@ class CaramelEngine:
         m = self.model
         batch = noise.shape[0]
         mu = torch.stack((m.lm_to_dit_proj(lm_h), m.res_to_dit_proj(res_h)), dim=1)
+        mu = mu.to(noise)
         mu = torch.cat((mu, torch.zeros_like(mu)))
         cond = m.estimator.cond_proj(previous).repeat(2, 1, 1)
         if self.cuda_graphs:
@@ -401,7 +406,8 @@ class CaramelEngine:
         for i in range(cap):
             pred = self._denoise(noise[i], lm_h, res_h, previous, rows)
             stops = m.stop_head(F.silu(m.stop_proj(lm_h))).argmax(dim=-1)
-            emb = m.enc_to_lm_proj(m.feat_encoder(pred[:, None]))
+            features = m.feat_encoder(pred[:, None].to(m.feat_encoder.in_proj.weight))
+            emb = m.enc_to_lm_proj(features.to(m.enc_to_lm_proj.weight))
             pos = prefix_len + i
             lm = m.fsq_layer(m.base_lm.step(emb, *base_cache, pos))
             res_in = m.fusion_concat_proj(torch.cat((lm, emb), dim=-1))
@@ -479,6 +485,9 @@ def add_runtime_args(parser: argparse.ArgumentParser):
                         help="Acoustic model precision. Auto uses native BF16 or FP16 on CUDA, FP32 on CPU.")
     parser.add_argument("--no-cuda-graphs", dest="cuda_graphs", action="store_false",
                         help="Run the flow estimator eagerly without CUDA graph capture.")
+    parser.add_argument("--vram-mode", choices=VRAM_MODES, default="default",
+                        help="CUDA memory savings: balanced offloads embeddings, low also offloads language "
+                             "models, minimal keeps only the flow estimator on GPU.")
 
 
 def engine_from_args(args: argparse.Namespace) -> CaramelEngine:
@@ -486,7 +495,8 @@ def engine_from_args(args: argparse.Namespace) -> CaramelEngine:
     # Keep this process-wide setting out of the library API.
     if not (os.getenv("OMP_NUM_THREADS") or os.getenv("MKL_NUM_THREADS")):
         torch.set_num_threads(min(6, torch.get_num_threads()))
-    return CaramelEngine(device=args.device, dtype=args.dtype, cuda_graphs=args.cuda_graphs)
+    return CaramelEngine(device=args.device, dtype=args.dtype, cuda_graphs=args.cuda_graphs,
+                         vram_mode=args.vram_mode)
 
 
 def main():
@@ -512,7 +522,7 @@ def main():
 
     try:
         engine = engine_from_args(args)
-        print(f"Running on {engine.device} ({engine.dtype})", flush=True)
+        print(f"Running on {engine.device} ({engine.dtype}, VRAM mode {engine.vram_mode})", flush=True)
         path, duration, elapsed = engine.generate(args.text, voice=args.voice, seed=args.seed, steps=args.steps,
                                                   style=args.tone, schedule=args.schedule, output=args.output,
                                                   best_of=args.best_of)
