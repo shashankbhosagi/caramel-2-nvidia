@@ -11,7 +11,7 @@ from urllib.parse import unquote
 
 import soundfile as sf
 
-from caramel import OUT_DIR, VOICES, CaramelEngine
+from caramel import OUT_DIR, VOICES, add_runtime_args, engine_from_args
 
 MAX_REQUEST_BYTES = 1_000_000
 
@@ -24,7 +24,7 @@ HTML = r"""<!doctype html>
 <style>
   :root {
     --serif: "Linux Libertine", Georgia, Times, "Source Serif Pro", serif;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --sans: system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     --mono: Menlo, Consolas, "Liberation Mono", monospace;
     --bg: #ffffff;
     --fg: #202122;
@@ -214,7 +214,7 @@ HTML = r"""<!doctype html>
     <h1>Caramel-2</h1>
     <button type="button" class="link-btn theme-toggle" id="themeBtn">dark</button>
   </div>
-  <p class="subtitle">Local speech synthesis on Apple Silicon. Outputs are saved to <code>generations/</code>.</p>
+  <p class="subtitle">Running locally with PyTorch on <strong>__RUNTIME__</strong>. Outputs are saved to <code>generations/</code>.</p>
 
   <form id="form">
     <div class="row">
@@ -376,7 +376,7 @@ form.onsubmit = async (e) => {
   const steps = Number(document.getElementById('steps').value) || 16;
   const best_of = Number(document.getElementById('best_of').value) || 4;
   const text = textEl.value.trim();
-  const seed = Number(document.getElementById('seed').value) || 697;
+  const seed = Number(document.getElementById('seed').value || 697);
   if (!text) return;
   submitBtn.disabled = true;
   statusEl.className = '';
@@ -433,7 +433,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/":
-            self._send(200, "text/html; charset=utf-8", HTML.encode("utf-8"))
+            self._send(200, "text/html; charset=utf-8", self.server.page)
         elif self.path == "/api/list":
             self._send(200, "application/json", json.dumps({"items": _list_generations()}).encode("utf-8"))
         elif self.path.startswith("/generations/"):
@@ -487,27 +487,32 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description="Caramel-2 local web interface.")
     parser.add_argument("--port", type=int, default=7860)
+    add_runtime_args(parser)
     args = parser.parse_args()
     try:
         server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     except OSError as exc:
         parser.error(f"can't use port {args.port} ({exc.strerror}). Try another one with --port.")
 
-    print("Loading Caramel-2...", flush=True)
-    t0 = time.perf_counter()
-    # MLX arrays belong to the thread that made them, so one thread loads and runs the model.
-    model = ThreadPoolExecutor(max_workers=1)
-    engine = model.submit(CaramelEngine).result()
-    print(f"Ready in {time.perf_counter() - t0:.2f}s. Open http://127.0.0.1:{args.port}", flush=True)
+    # Serialize inference so simultaneous requests can safely reuse CUDA graph buffers.
+    with server, ThreadPoolExecutor(max_workers=1) as model:
+        print("Loading Caramel-2...", flush=True)
+        t0 = time.perf_counter()
+        server.model = model
+        try:
+            engine = model.submit(engine_from_args, args).result()
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        server.engine = engine
+        runtime = f"{str(engine.device).upper()} ({str(engine.dtype).removeprefix('torch.')})"
+        server.page = HTML.replace("__RUNTIME__", runtime).encode("utf-8")
+        print(f"Ready on {runtime} in {time.perf_counter() - t0:.2f}s. "
+              f"Open http://127.0.0.1:{server.server_port}", flush=True)
 
-    server.engine = engine
-    server.model = model
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":

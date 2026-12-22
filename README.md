@@ -1,178 +1,106 @@
-# Caramel-2, a voice model that runs on your MacBook
+# Caramel-2 for NVIDIA GPUs
 
 ![Caramel-2](cover.png)
 
-**Caramel-2 is a 1.1B parameter text-to-speech model that we believe is the current state-of-the-art at producing human-sounding audio.** It's free, open source and runs on consumer-grade hardware.
+This PyTorch port runs [Cloudy's Caramel-2](https://cloudy.so/caramel) locally on NVIDIA CUDA, with a CPU fallback. It uses the original [1.1B-parameter model, tokenizer, vocoder and voice files](https://huggingface.co/naklecha/caramel-2) directly. Once downloaded, speech synthesis works offline.
 
-You type a sentence and it says it like a person would. It can laugh, hesitate and stutter the way humans do. There are two English voices, one female and one male, and everything runs offline on a Mac with Apple Silicon.
+Choose between two English voices and six tones, generate a mastered 48 kHz mono WAV, or stream audio as it is produced.
 
-It was built entirely on [Cloudy](https://cloudy.so).
+## Set up on Linux
 
-- [Listen to it](https://cloudy.so/caramel), the post has 16 clips
-- [Download the model](https://huggingface.co/naklecha/caramel-2) from Hugging Face
-- It's free to use, including commercially
-
-## set it up
-
-The easy way is to let your coding agent do it. Copy this prompt into Claude Code, Codex or Cursor. It asks what you want to make first, then sets everything up. If you don't have a Mac, it can try to get Caramel-2 running on what you do have, like an NVIDIA GPU. We've only tested it on Macs.
-
-```text
-Help me set up Caramel-2 and make something magical with it. Caramel-2 is a free, open source text-to-speech model that sounds like a real person talking. You handle the setup, I'll bring the ideas.
-
-What it can do:
-- Two English voices in one model, caramel-2-female and caramel-2-male, so two people can talk to each other.
-- Six tones: normal, thinking, happy, excited, serious and shout.
-- Pauses. Write <p:200>, <p:500> or <p:900> in the text for a short, medium or long one. They are hints, so the exact length varies.
-- Hesitations and stutters. Type them the way people say them, like "um," or "I... I think so".
-- Laughs and breaths. They come from the model when the line calls for them. There is no tag for them.
-- A different take of the same line with another --seed. By default it makes four takes and keeps the cleanest. --best-of 1 makes one, about twice as fast.
-- Streaming from Python, so audio starts playing while the rest is still being made. On an M3 Pro the first sound takes about 0.2 seconds.
-- A local web page where I can type text, pick a voice and a tone, and hear it. Start it with .venv/bin/python web.py.
-- It saves 48 kHz WAV files, and everything runs offline.
-
-1. Look at my computer before you install anything. Caramel-2 is built for MacBooks and other Macs with Apple Silicon, and needs about 4 GB of free disk space.
-
-2. Then talk to me, in one short message:
-   - Tell me in a few friendly sentences what Caramel-2 can do, and that we can build something magical with it.
-   - Give me three or four ideas. If you already know what I'm working on, fit them to that. Some starting points: a bedtime story with my kid's name in it, a phone call between two old friends, a tiny podcast about something I love, a voice for my app or game.
-   - Ask me what topic I want to hear first, and whether I have something bigger in mind.
-   - If this isn't a Mac with Apple Silicon, say so kindly. Explain that Caramel-2 is built for MacBooks and can be ported to other hardware, such as an NVIDIA GPU, and ask if I'd like you to do that.
-   Wait for my answer. If I have no topic, pick a fun one yourself.
-
-3. Set it up. On a Mac, check for git, uv and ffmpeg, and install any that are missing with Homebrew. Then run:
-   git clone https://github.com/naklecha/caramel-2.git
-   cd caramel-2
-   uv venv --python 3.12 .venv
-   uv pip install --python .venv/bin/python -r requirements.txt
-   .venv/bin/hf download naklecha/caramel-2 config.json tokenizer.json model.safetensors vocoder.safetensors voices.safetensors --local-dir weights
-   The model is about 2.4 GB. Read README.md while it downloads.
-
-   If I said yes to a port, get the code and the model the same way, but leave mlx out of the install. On Linux with an NVIDIA GPU, first try MLX's own CUDA build, mlx[cuda] at the version in requirements.txt. caramel.py may run on it with few changes. If that doesn't work, or on other hardware, rewrite the MLX parts in PyTorch. The whole model is in caramel.py and the weights are ordinary safetensors files. Nobody has tested Caramel-2 off a Mac yet, so tell me how it goes, and check that the speech is clear and says the right words before you call it done.
-
-4. Make the first recording about my topic. Write a short script the way people really talk, with a hesitation, a pause or a change of tone where it fits, and use both voices if it suits the topic. Make each line its own file, one to three sentences long, since long text causes more mistakes. Write numbers out as words. For example:
-   .venv/bin/python caramel.py --tone happy -o 01.wav "Wait, hold on... you actually got the apartment?"
-   .venv/bin/python caramel.py --voice caramel-2-male -o 02.wav "I did. <p:500> I, um... I still can't believe it."
-   Files are saved in generations/. Join the lines with ffmpeg and play the result for me, with afplay on a Mac. If a line sounds off, try another seed.
-
-5. Ask me what I think and what we should make next, then help me build it. For anything with many lines, use CaramelEngine from Python so the model loads only once. Tell me where everything is installed and how to make it say anything I want.
-
-If something fails, fix it and try again, or tell me exactly what is blocking you. Don't ask me to paste passwords, keys or tokens into this chat.
-```
-
-### or do it by hand
-
-You need a Mac with Apple Silicon, about 4 GB of free disk space, and `uv` and `ffmpeg` (`brew install uv ffmpeg`).
+Run these commands from the root of this checkout. The tested setup uses Python 3.12, `uv`, an NVIDIA driver that supports the CUDA 12.8 PyTorch build, and FFmpeg with libopus. FFmpeg is optional for the voice conditioning pass. Allow about 10 GiB for the environment and weights, plus download cache space.
 
 ```bash
-git clone https://github.com/naklecha/caramel-2.git
-cd caramel-2
+nvidia-smi
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
-
-# download the model, about 2.4 GB
+uv pip install --python .venv/bin/python --torch-backend cu128 -r requirements.txt
+.venv/bin/python -c 'import torch; print(torch.__version__, torch.cuda.get_device_name())'
 .venv/bin/hf download naklecha/caramel-2 config.json tokenizer.json model.safetensors vocoder.safetensors voices.safetensors --local-dir weights
 ```
 
-## make it talk
+For a CPU-only installation, use `--torch-backend cpu` and skip the GPU checks. Keep all five model files together in `weights/` or at the repository root.
+
+## Generate speech
 
 ```bash
-.venv/bin/python caramel.py "Hey, um... I'm Caramel. This is actually my voice."
+.venv/bin/python caramel.py --device cuda --best-of 1 -o hello.wav "Hello there. This is my voice running on your laptop."
+.venv/bin/python caramel.py --voice caramel-2-male --tone happy "Wait, hold on... you actually got the apartment?"
+.venv/bin/python caramel.py --tone thinking --seed 42 "I, um... <p:500> I think so."
 ```
 
-That saves a WAV file in `generations/`. Here's the male voice, and a tone:
+The first command writes `generations/hello.wav`. An absolute output path overrides that directory. Run `.venv/bin/python caramel.py --help` for all options.
 
-```bash
-.venv/bin/python caramel.py --voice caramel-2-male "Wait, hold on... you actually got the apartment?"
-.venv/bin/python caramel.py --tone happy "I can't believe you remembered."
-```
-
-## what you can change
-
-| | what to write |
+| Control | Values |
 | --- | --- |
-| voice | `--voice caramel-2-female` (default) or `--voice caramel-2-male` |
-| tone | `--tone normal`, `thinking`, `happy`, `excited`, `serious` or `shout` |
-| hesitations | just type them, like `um,` or `I... I think so` |
-| pauses | `<p:200>`, `<p:500>` or `<p:900>` in the text, for a short, medium or long pause |
-| a different take | `--seed 42`, or any other number |
-| speed | `--best-of 1` makes one take instead of four |
-| file name | `-o hello.wav` |
+| Voice | `--voice caramel-2-female` (default) or `--voice caramel-2-male` |
+| Tone | `--tone normal` (default), `thinking`, `happy`, `excited`, `serious` or `shout` |
+| Pauses | `<p:200>`, `<p:500>` or `<p:900>` suggest short, medium or long pauses. Timing varies. |
+| Take | `--seed 697` by default. Different runtimes and precisions may produce different audio for the same seed. |
+| Candidates | `--best-of 4` generates four takes in parallel and selects one. Use `1`, `2` or `3` for less work. |
+| Flow steps | `--steps 16` by default. Try `--steps 10 --best-of 1` for fast previews. |
+| Guidance | `--schedule cosine125_180` (default), `cosine130_185`, `linear120_185` or `flat125` |
 
-The pauses are hints, not timers. We measured 145 takes and only 23 landed within 0.1 seconds of the number we asked for, so if the length matters, try a few seeds.
+Use short passages and spell out numbers. Check names, codes and long lines by ear. Lower step counts can miss words. The model can produce laughter or breaths from context.
 
-By default Caramel-2 makes four takes of every line and keeps the cleanest one.
+## Use the browser
 
-## how fast it is
+```bash
+.venv/bin/python web.py --device cuda
+```
 
-Measured on a MacBook Pro with an M3 Pro chip:
+Open [127.0.0.1:7860](http://127.0.0.1:7860). The page shows the active device and precision. The server loads the model once, queues requests on one worker, and saves results in `generations/`. Stop it with Ctrl+C.
 
-| text | audio | time to make it (default, four takes) | with `--best-of 1` |
-| --- | ---: | ---: | ---: |
-| 5 words | about 2 s | 4.5 s | 2.8 s |
-| 14 words | about 3.5 s | 7.7 s | 3.5 s |
-| 32 words | about 9 s | 17.7 s | 9.6 s |
-
-So one take is ready in about the time it takes to play, and the default takes about twice as long.
-
-If you stream it from Python, **you hear the first sound after about 0.2 seconds**, and it makes audio almost twice as fast as it plays. Streaming makes one quicker take, so it skips the "keep the cleanest one" step.
-
-It used up to 5.3 GB of memory in these tests. Each time is the average of six runs, after the model has loaded.
-
-## how good it is
-
-We had each voice read 90 passages, almost 20,000 words in total. A speech recognizer wrote down what it heard, and we compared that with the original text. These are all first attempts, nothing was retried or picked by hand.
-
-| | female | male | both |
-| --- | ---: | ---: | ---: |
-| words it got wrong | 3.06% | 4.13% | **3.60%** |
-| naturalness (UTMOS, 1 to 5) | 3.70 | 3.78 | **3.74** |
-| words per minute | 206 | 205 | 206 |
-
-UTMOS is a model that predicts how natural a recording sounds to people. Higher is better.
-
-Here's the same test split by what it was reading:
-
-| | words tested | words it got wrong | naturalness |
-| --- | ---: | ---: | ---: |
-| scripted calls | 1,420 | 1.5% | 4.08 |
-| essays | 5,756 | 1.6% | 3.32 |
-| everyday calls | 2,552 | 1.6% | 3.80 |
-| short exchanges | 990 | 2.1% | 3.81 |
-| new conversations | 3,726 | 2.2% | 3.86 |
-| long replies | 4,944 | 8.5% | 3.33 |
-| numbers and letters | 304 | 10.2% | 3.89 |
-
-### what it's bad at
-
-- **Long replies.** They cause 59% of all the mistakes. Short exchanges do much better, so split long text into shorter pieces.
-- **Numbers and letters.** It gets about 1 in 10 wrong, so listen back to phone numbers and codes.
-- **Other languages.** It only speaks English.
-
-We haven't compared it side by side with other voice models yet. "State-of-the-art" is what we believe after listening to it a lot, so [have a listen](https://cloudy.so/caramel) and decide for yourself.
-
-## use it from python
+## Use Python
 
 ```python
-from caramel import CaramelEngine
+import soundfile as sf
+from caramel import CaramelEngine, SAMPLE_RATE
 
-engine = CaramelEngine()
-path, seconds, took = engine.generate(
+engine = CaramelEngine(device="cuda")
+path, seconds, elapsed = engine.generate(
     "Honestly, you can make me say anything.",
-    voice="caramel-2-female",
-    style="happy",
+    voice="caramel-2-female", style="happy", best_of=1,
 )
+
+with sf.SoundFile("stream.wav", "w", SAMPLE_RATE, 1, subtype="PCM_24") as wav:
+    for samples in engine.stream("Here comes the next line.", voice="caramel-2-male"):
+        wav.write(samples)
 ```
 
-To play audio while it's still being made, use `engine.stream(text, voice)`. It gives you chunks of 48 kHz mono audio.
+Reuse the engine for successive lines. Process one request at a time per engine because CUDA graphs share buffers. The stream yields mono float32 NumPy arrays of up to 320 ms each. It uses a single seven-step take and skips ranking and final loudness mastering.
 
-## use it in your browser
+## Runtime and tuning
+
+The CLI, web server and benchmark accept the same runtime options.
+
+- `--device auto` uses CUDA when available and CPU otherwise. Use `--device cuda` to require GPU execution. If it fails, check `nvidia-smi` and the PyTorch device check above. A container also needs access to the NVIDIA devices.
+- `--dtype auto` uses native BF16 on supported GPUs, FP16 on other CUDA GPUs, and FP32 on CPU. Override with `bfloat16`, `float16` or `float32`. The vocoder always uses FP32.
+- `--no-cuda-graphs` runs the denoising steps eagerly if graph capture causes trouble. In Python pass `cuda_graphs=False`.
+- For limited VRAM use `--best-of 1` and shorter passages. The CPU fallback is slower. The command-line tools cap PyTorch threads at six unless you set `OMP_NUM_THREADS` or `MKL_NUM_THREADS`.
+
+The acoustic model fuses the query/key/value and feed-forward input projections while loading the checkpoint. It uses PyTorch scaled dot-product attention, shares the prompt computation across candidates, and updates preallocated key/value caches in place. CUDA graphs replay the flow estimator for each denoising step. The vocoder carries convolution history between chunks to bound memory on longer lines.
+
+## Measured performance
+
+Tested on an NVIDIA GeForce RTX 4060 Laptop GPU (8 GB), Arch Linux, PyTorch 2.11.0+cu128 and BF16. The input was “Hello there. This is my voice running on your laptop.” Times are medians of three runs per setting after one warm-up. File generation includes decoding, ranking where applicable, mastering and WAV output. Model loading is separate.
+
+| Mode | Audio | With CUDA graphs | Without graphs |
+| --- | ---: | ---: | ---: |
+| Four takes, 16 steps (default) | 3.36 s | 2.291 s | 2.395 s |
+| One take, 16 steps | 3.04 s | 1.029 s | 1.078 s |
+| One take, 10 steps | 3.04 s | 0.752 s | 0.783 s |
+| Streaming, 7 steps | 3.04 s | 0.516 s | 0.535 s |
+
+The first streamed chunk arrived in a median of 60 ms with a warm engine. Peak allocated PyTorch GPU memory was 2.39 GiB in this benchmark. Driver overhead, reserved memory, text length and other processes can increase total GPU memory use. Power limits and clock speeds affect timing.
 
 ```bash
-.venv/bin/python web.py
+.venv/bin/python benchmark.py --device cuda
+.venv/bin/python benchmark.py --device cuda --no-cuda-graphs
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
-Open http://127.0.0.1:7860, type some text, pick a voice and a tone, and press Generate. It works offline too.
+Unit tests use small synthetic tensors. The two integration tests also run when CUDA and the model checkpoint are available. They check graph replay against eager inference, generation with the original weights, and streaming. The benchmark accepts `--runs` and `--text` and uses temporary WAV files.
 
-## license
+## License and credit
 
-Apache 2.0. You can use it, change it, fine-tune it and sell things made with it. If you share the model or something built from it, keep the [LICENSE](LICENSE) and [NOTICE](NOTICE) files and credit [Cloudy](https://cloudy.so).
+This repository adapts the original Caramel-2 inference code by [Cloudy](https://cloudy.so) for PyTorch and NVIDIA CUDA. Caramel-2 was distilled from VoxCPM2 by OpenBMB. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for Apache 2.0 terms and attribution.
